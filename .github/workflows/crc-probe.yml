@@ -1,0 +1,123 @@
+name: CRC reloc probe
+
+# Throwaway experiment: prove that the kcrctab ABS32 error is caused by a weak
+# undefined __crc_<sym>, and which definition style clears it. Mirrors
+# include/linux/export.h's __CRC_SYMBOL verbatim, so the assembler sees exactly
+# what gsi.o sees on arm64. Every link step is allowed to fail: the log is the
+# point.
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang + lld
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld binutils-aarch64-linux-gnu
+          clang --version | head -1
+          ld.lld --version | head -1
+
+      - name: Build the fixtures
+        run: |
+          mkdir -p probe && cd probe
+          cat > weak.c <<'EOF'
+          #define __CRC_SYMBOL(sym, sec)						\
+          	asm("	.section \"___kcrctab" sec "+" #sym "\", \"a\"	\n"	\
+          	    "	.weak	__crc_" #sym "				\n"	\
+          	    "	.long	__crc_" #sym "				\n"	\
+          	    "	.previous					\n");
+          __CRC_SYMBOL(gsi_write_channel_scratch, "")
+          int gsi_write_channel_scratch(void) { return 0; }
+          EOF
+          cat > abs_globl.c <<'EOF'
+          /* separate translation unit: strong absolute, no binding change */
+          asm(".globl __crc_gsi_write_channel_scratch\n"
+              ".set   __crc_gsi_write_channel_scratch, 0\n");
+          EOF
+          cat > abs_weak.c <<'EOF'
+          /* separate translation unit, binding left weak */
+          asm(".weak __crc_gsi_write_channel_scratch\n"
+              ".set  __crc_gsi_write_channel_scratch, 0\n");
+          EOF
+          for f in weak abs_globl abs_weak; do
+            clang --target=aarch64-linux-gnu -c $f.c -o $f.o || echo "COMPILE FAIL $f"
+          done
+          echo "--- abs_globl.o symbol table ---"
+          aarch64-linux-gnu-readelf -s abs_globl.o | grep __crc_ || true
+          echo "--- abs_weak.o symbol table ---"
+          aarch64-linux-gnu-readelf -s abs_weak.o  | grep __crc_ || true
+
+      - name: A - weak undefined alone (expect the kernel's exact failure)
+        run: |
+          cd probe
+          set +e
+          ld.lld -shared weak.o -o a.so
+          echo "A exit=$?"
+
+      - name: B - weak undefined + strong absolute in another TU
+        run: |
+          cd probe
+          set +e
+          ld.lld -shared weak.o abs_globl.o -o b.so
+          echo "B exit=$?"
+          echo "--- relocations in b.so (want none against __crc_) ---"
+          aarch64-linux-gnu-readelf -r b.so | grep __crc_ || echo "no __crc_ relocations"
+          echo "--- kcrctab content (want 00000000) ---"
+          aarch64-linux-gnu-objdump -s -j '___kcrctab+gsi_write_channel_scratch' b.so || true
+
+      - name: C - weak undefined + weak absolute in another TU
+        run: |
+          cd probe
+          set +e
+          ld.lld -shared weak.o abs_weak.o -o c.so
+          echo "C exit=$?"
+          aarch64-linux-gnu-objdump -s -j '___kcrctab+gsi_write_channel_scratch' c.so || true
+
+      - name: E - hidden absolute appended in the SAME TU as the weak ref
+        run: |
+          cd probe
+          cat > e_self.c <<'EOF'
+          #define __CRC_SYMBOL(sym, sec)						\
+          	asm("	.section \"___kcrctab" sec "+" #sym "\", \"a\"	\n"	\
+          	    "	.weak	__crc_" #sym "				\n"	\
+          	    "	.long	__crc_" #sym "				\n"	\
+          	    "	.previous					\n");
+          __CRC_SYMBOL(gsi_write_channel_scratch, "")
+          int gsi_write_channel_scratch(void) { return 0; }
+          asm(".hidden __crc_gsi_write_channel_scratch\n"
+              ".set    __crc_gsi_write_channel_scratch, 0\n");
+          EOF
+          set +e
+          clang --target=aarch64-linux-gnu -c e_self.c -o e_self.o
+          echo "E compile exit=$?"
+          aarch64-linux-gnu-readelf -s e_self.o | grep __crc_ || true
+          ld.lld -shared e_self.o -o e.so
+          echo "E link exit=$?"
+          aarch64-linux-gnu-objdump -s -j '___kcrctab+gsi_write_channel_scratch' e.so || true
+
+      - name: F - hidden absolute in another TU
+        run: |
+          cd probe
+          cat > abs_hidden.c <<'EOF'
+          asm(".globl __crc_gsi_write_channel_scratch\n"
+              ".hidden __crc_gsi_write_channel_scratch\n"
+              ".set   __crc_gsi_write_channel_scratch, 0\n");
+          EOF
+          set +e
+          clang --target=aarch64-linux-gnu -c abs_hidden.c -o abs_hidden.o
+          ld.lld -shared weak.o abs_hidden.o -o f.so
+          echo "F link exit=$?"
+          aarch64-linux-gnu-objdump -s -j '___kcrctab+gsi_write_channel_scratch' f.so || true
+
+      - name: D - relocatable stage first, like cmd_modversions_c does
+        run: |
+          cd probe
+          set +e
+          ld.lld -r weak.o abs_globl.o -o d_r.o
+          echo "D -r exit=$?"
+          ld.lld -shared d_r.o -o d.so
+          echo "D -shared exit=$?"

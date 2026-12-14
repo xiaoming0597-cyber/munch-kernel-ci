@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    paths: ['scripts/**', 'patches/**', 'tests/**', 'examples/**', 'Dockerfile', '.github/workflows/**', 'config.env', 'config/**']
+  pull_request:
+    paths: ['scripts/**', 'patches/**', 'tests/**', 'examples/**', 'Dockerfile', '.github/workflows/**', 'config.env', 'config/**']
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint, test scripts, and check workflows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ShellCheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends shellcheck
+          shellcheck --severity=warning --external-sources scripts/*.sh patches/*.sh tests/*.sh
+
+      - name: actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint -color
+
+      - name: Run unit tests
+        run: bash tests/run_tests.sh
+
+      - name: Validate config profiles
+        run: |
+          # Every profile must parse and pass validation without a real build.
+          fail=0
+          for f in config.env config/*.env; do
+            [ -f "$f" ] || continue
+            echo "::group::$f"
+            if GITHUB_ENV="" GITHUB_STEP_SUMMARY="" CONFIG_ENV="$f" bash scripts/config.sh >/dev/null; then
+              echo "OK: $f"
+            else
+              echo "::error file=$f::config validation failed"
+              fail=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$fail"
+
+      - name: Check upstream endpoints are alive
+        continue-on-error: true
+        run: |
+          # Informational: these are the URLs a build depends on. A failure here
+          # means an upstream moved, which is worth knowing before someone's
+          # build breaks at minute 40.
+          status=0
+          while read -r url; do
+            [ -n "$url" ] || continue
+            code=$(curl -s -o /dev/null -w '%{http_code}' -L --max-time 30 "$url" || echo 000)
+            if [ "$code" = "200" ]; then
+              printf '  ok   %s\n' "$url"
+            else
+              printf '  %-4s %s\n' "$code" "$url"; status=1
+            fi
+          done <<'URLS'
+          https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh
+          https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh
+          https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh
+          https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh
+          https://raw.githubusercontent.com/rsuntk/KernelSU/master/kernel/setup.sh
+          https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/main/setup.sh
+          https://github.com/SukiSU-Nova/SukiSU_patch
+          https://github.com/ReSukiSU/ReSukiSU_Patches
+          https://gitlab.com/simonpunk/susfs4ksu
+          https://github.com/osm0sis/AnyKernel3
+          https://android.googlesource.com/platform/system/tools/mkbootimg
+          URLS
+          exit "$status"
