@@ -84,6 +84,41 @@ for d in "${missing[@]}"; do
 	ok "techpack/${d}: $(find "$KERNEL_DIR/techpack/$d" -type f | wc -l) files"
 done
 
+# --- donor/target API reconciliation -------------------------------------
+#
+# A sibling drop is not a drop-in: `techpack/display` calls back into the rest
+# of the tree, and Xiaomi's own core files differ per device. Each entry below
+# is a symbol the donor references that this tree does not define, with the
+# stock equivalent it must use instead. Grafting without this dies at the final
+# vmlinux link:
+#
+#   ld.lld: error: undefined symbol: backlight_device_get_by_type_a
+#   >>> referenced by dsi_panel.c:710 (techpack/display/msm/dsi/dsi_panel.o)
+#   ld.lld: error: undefined symbol: backlight_device_get_by_type_b
+#
+# dagu (Mi Pad 5) drives two KTZ8866 backlight controllers, so its
+# drivers/video/backlight/backlight.c grew get_by_type_a/_b variants that pick
+# the device by name ("KTZ8866A"/"KTZ8866B"). munch has one controller and the
+# stock tree only ships backlight_device_get_by_type(), which is exactly the
+# lookup those two variants perform. The a/b paths are only ever reached when a
+# panel DT node asks for dual backlight, which munch's never does, so mapping
+# both to the stock helper is behaviour-preserving here.
+reconcile_graft_apis() {
+	local f="$KERNEL_DIR/techpack/display/msm/dsi/dsi_panel.c"
+
+	[ -f "$f" ] || return 0
+	grep -q 'backlight_device_get_by_type_[ab]' "$f" || return 0
+
+	sed -i -e 's/backlight_device_get_by_type_a(/backlight_device_get_by_type(/g' \
+		-e 's/backlight_device_get_by_type_b(/backlight_device_get_by_type(/g' "$f"
+
+	if grep -q 'backlight_device_get_by_type_[ab]' "$f"; then
+		die "could not map the donor's dual-backlight lookups onto this tree's backlight_device_get_by_type()"
+	fi
+	ok "dsi_panel.c: dual-backlight lookups mapped to backlight_device_get_by_type()"
+}
+reconcile_graft_apis
+
 # The tree's own Kbuild is what actually includes the grafted directories, and
 # every Xiaomi 4.19 drop we have seen ships the identical file. Refuse to
 # continue if a future tree has a Kbuild that would silently ignore the graft,
