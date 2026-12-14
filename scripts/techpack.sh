@@ -119,6 +119,51 @@ reconcile_graft_apis() {
 }
 reconcile_graft_apis
 
+# --- UAPI reconciliation --------------------------------------------------
+#
+# The second donor (munch-devs' 4.19.325 tree, the one that was seen booting on
+# this phone) carries munch's own panel/SDE code, so it is the most faithful
+# display stack available -- but its `sde_plane.c` uses two identifiers that
+# Xiaomi added to `include/uapi/drm/sde_drm.h` after the 4.19.157 drop, and the
+# stock header does not define them:
+#
+#   techpack/display/msm/sde_plane.c:4029: use of undeclared identifier
+#   'FOD_PRESSED_LAYER_ZORDER'                                    (x4)
+#
+# Both additions are pure enum/constant extensions, and both are guarded so a
+# tree that already has them keeps its own value. SDE_DRM_BLEND_OP_MAX has to
+# grow by one at the same time because the kernel sizes
+# `blend_op[SDE_DRM_BLEND_OP_MAX]` tables from it; accepting one more opcode is
+# backwards compatible with a userspace that never emits it.
+reconcile_uapi_sde_drm() {
+	local hdr="$KERNEL_DIR/include/uapi/drm/sde_drm.h"
+	local tp="$KERNEL_DIR/techpack/display"
+
+	[ -f "$hdr" ] || return 0
+	[ -d "$tp" ] || return 0
+	grep -rqE 'FOD_PRESSED_LAYER_ZORDER|SDE_DRM_BLEND_OP_LAYER_COLOR' "$tp" 2>/dev/null || return 0
+
+	local added=""
+
+	if ! grep -q 'SDE_DRM_BLEND_OP_LAYER_COLOR' "$hdr"; then
+		sed -i 's|^#define SDE_DRM_BLEND_OP_MAX\( *\)4$|#define SDE_DRM_BLEND_OP_LAYER_COLOR    4\n#define SDE_DRM_BLEND_OP_MAX            5|' "$hdr"
+		grep -q 'SDE_DRM_BLEND_OP_LAYER_COLOR' "$hdr" \
+			|| die "could not extend ${hdr} with SDE_DRM_BLEND_OP_LAYER_COLOR"
+		added="${added} SDE_DRM_BLEND_OP_LAYER_COLOR"
+	fi
+
+	if ! grep -q 'FOD_PRESSED_LAYER_ZORDER' "$hdr"; then
+		# Insert ahead of the include guard's closing #endif.
+		sed -i 's|^#endif /\* _SDE_DRM_H_ \*/$|#ifndef FOD_PRESSED_LAYER_ZORDER\n#define FOD_PRESSED_LAYER_ZORDER 0x20000000u\n#endif\n\n#endif /* _SDE_DRM_H_ */|' "$hdr"
+		grep -q 'FOD_PRESSED_LAYER_ZORDER' "$hdr" \
+			|| die "could not extend ${hdr} with FOD_PRESSED_LAYER_ZORDER"
+		added="${added} FOD_PRESSED_LAYER_ZORDER"
+	fi
+
+	ok "sde_drm.h:${added} appended for the donor's SDE"
+}
+reconcile_uapi_sde_drm
+
 # The tree's own Kbuild is what actually includes the grafted directories, and
 # every Xiaomi 4.19 drop we have seen ships the identical file. Refuse to
 # continue if a future tree has a Kbuild that would silently ignore the graft,
