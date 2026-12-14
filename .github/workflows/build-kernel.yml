@@ -152,6 +152,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A Windows checkout with core.autocrlf=true can commit CRLF shell
+      # scripts, which bash then reports as "line 11: $'\r': command not
+      # found". .gitattributes pins LF, and this step strips any residue from
+      # trees committed before that file existed.
+      - name: Enforce LF line endings
+        run: |
+          set -euo pipefail
+          fixed=$(grep -rIl $'\r' --include='*.sh' --include='*.yml' --include='*.env' \
+                    --include='*.py' --include='*.patch' . 2>/dev/null || true)
+          if [ -n "$fixed" ]; then
+            echo "$fixed" | while read -r f; do
+              echo "stripping CR: $f"
+              sed -i 's/\r$//' "$f"
+            done
+          fi
+          if grep -rIq $'\r' --include='*.sh' .; then
+            echo "::error::CRLF still present in shell scripts"
+            exit 1
+          fi
+          bash -n scripts/config.sh
+          bash -n scripts/build.sh
+          echo "line endings OK"
+
       - name: Resolve configuration
         run: bash scripts/config.sh
 

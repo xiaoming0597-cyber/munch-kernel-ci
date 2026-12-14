@@ -1,0 +1,15 @@
+# Everything here runs on Linux runners. Force LF in the repository *and* in
+# every checkout, so a Windows workstation with core.autocrlf=true can never
+# ship CRLF shell scripts again ("scripts/config.sh: line 11: $'\r': command
+# not found").
+* text=auto eol=lf
+
+*.sh      text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+*.env     text eol=lf
+*.config  text eol=lf
+*.patch   text eol=lf
+*.py      text eol=lf
+*.md      text eol=lf
+Dockerfile text eol=lf
