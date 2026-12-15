@@ -444,9 +444,8 @@ import sys
 p=sys.argv[1]
 s=open(p,encoding="utf-8").read()
 start=s.find("static void inotify_fdinfo(")
-end=s.find("\nvoid inotify_show_fdinfo",start)
-if start >= 0 and end > start:
-    body="""static void inotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)
+if start >= 0:
+    body="""static void inotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark, struct file *file)
 {
 	struct inotify_inode_mark *inode_mark;
 	struct inode *inode;
@@ -463,11 +462,16 @@ if start >= 0 and end > start:
 		seq_putc(m, '\\n');
 		iput(inode);
 	}
-}"""
-    s=s[:start]+body+s[end:]
+}
+
+void inotify_show_fdinfo(struct seq_file *m, struct file *f)
+{
+	show_fdinfo(m, f, inotify_fdinfo);
+}
+#endif"""
+    s=s[:start]+body+"\n"
     open(p,"w",encoding="utf-8").write(s)
 PY
-
 	[ -n "${CLANG_PATH:-}" ] && export PATH="${CLANG_PATH}:${PATH}"
 	export KBUILD_BUILD_HOST=${KBUILD_BUILD_HOST:-Github-Action}
 	export KBUILD_BUILD_USER=${KBUILD_BUILD_USER:-kernelsu-action}
