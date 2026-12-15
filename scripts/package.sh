@@ -1,121 +1,285 @@
-# Xiaomi K40S / POCO F4 (munch) - HyperOS OS1.0.2 (V816.0.2.0.ULMCNXM, Android 14)
-# ReSukiSU stage 2: manual-hook KSU + hide_stuff + path_umount, built on the
-# exact stock kernel source so the vendor partition's modules keep loading.
-CONFIG_ENV=config/munch-stock-ksu.env
+#!/usr/bin/env bash
+# Package build output: AnyKernel3 flashable zip, optional boot image, and build manifest.
 
-# == Kernel source ==
-# munch-s-oss is Xiaomi's own drop for this exact device at 4.19.157, i.e. the
-# source the /vendor/lib/modules batch was compiled against. That matters more
-# than it sounds: all 48 modules there (30x audio_*, qca_cld3_qca6390/6490 wifi,
-# fpc1540 + gf_spi fingerprint, exfat, lcd, mpq-*, rmnet_*) carry genksyms CRCs,
-# and CONFIG_MODVERSIONS=y on both sides means check_version() compares every
-# symbol CRC the module imports. A tree one patchlevel off compiles and boots
-# but every module is rejected, which is exactly what the 4.19.325 tree did:
-#
-#   /proc/modules            -> 0 lines
-#   ip link                  -> no wlan0 (wifi dead), no audio, no fingerprint
-#
-# Only this tree makes those CRCs match. Its one defect is that Xiaomi stripped
-# techpack/ down to stub/, so the builtin Qualcomm display stack cannot link --
-# repaired below by grafting the sibling alioth-r-oss drop's techpack/display.
-KERNEL_SOURCE=https://github.com/MiCode/Xiaomi_Kernel_OpenSource
-KERNEL_SOURCE_BRANCH=munch-s-oss
-KERNEL_CONFIG=munch_user_defconfig
+set -euo pipefail
+# shellcheck source=scripts/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-# Graft vendor display stack. alioth-r-oss (K40 / POCO F3, same SM8250 "kona"
-# display controller, Android 11 like this ROM) is the closest sibling drop
-# that still ships techpack/{display,video,camera}. techpack/Kbuild discovers
-# subdirectories with `find` and techpack/display/Makefile gates on
-# CONFIG_ARCH_KONA + config/konadisp.conf, so the copy needs no Makefile edit.
-TECHPACK_FROM=MiCode/Xiaomi_Kernel_OpenSource
-TECHPACK_REF=alioth-r-oss
-TECH_PACK_DIRS=display
+KERNEL_DIR=${KERNEL_DIR:?KERNEL_DIR must be set}
+WORKSPACE=${WORKSPACE:-$(cd "${KERNEL_DIR}/.." && pwd)}
+ARCH=${ARCH:-arm64}
+BOOT_OUT="${KERNEL_DIR}/out/arch/${ARCH}/boot"
+AK3="${WORKSPACE}/AnyKernel3"
 
-# The configuration lifted from this phone's own /proc/config.gz (6450 lines,
-# 172891 bytes, verified byte-identical to the running stock kernel's). Not a
-# nearby tree's defconfig: the exact running .config.
-FULL_CONFIG=config/munch-stock-full.config
-# Keep the stock version segment so vermagic reads 4.19.157-perf-ge77af8ae3f6a.
-STOCK_LOCALVERSION=perf-ge77af8ae3f6a
-KERNEL_IMAGE_NAME=Image
-ARCH=arm64
-KERNEL_NAME=MunchStockKSU-SUSFS
+ak3_resolve_mode() {
+	local mode=${AK3_MODE:-auto}
+	if [ "$mode" = "auto" ]; then
+		local kver=${KERNEL_VERSION:-}
+		if [ -z "$kver" ] && [ -f "${KERNEL_DIR}/Makefile" ]; then
+			kver=$(kernel_version "$KERNEL_DIR" || echo "0.0")
+		fi
+		if [ -n "$kver" ] && ver_ge "$kver" "5.10"; then
+			mode="gki"
+		else
+			mode="legacy"
+		fi
+	fi
+	printf '%s' "$mode"
+}
 
-# 4.19 has no CONFIG_WERROR (5.15 only) and its Makefile promotes several
-# diagnostics to errors through `$(call cc-option,...)`. KCFLAGS lands last, so
-# a -Wno-error=<diag> here overrides the matching -Werror=<diag>. Only clang
-# diagnostics belong here: -Werror=designated-init is GCC-only and passing it
-# trips the tree's own -Werror=unknown-warning-option.
-EXTRA_CMDS:LD=ld.lld KCFLAGS='-Wno-error=strict-prototypes -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=date-time -Wno-error=unknown-warning-option'
-CUSTOM_CMDS:CLANG_TRIPLE=aarch64-linux-gnu-
+ak3_write_script() {
+	local dest=$1 mode=$2
+	local kstring="KernelSU Action (${DEVICE:-device} / ${KSU_NAME:-none} ${KSU_VERSION_LABEL:-})"
 
-# == Clang ==
-# The stock image was built with clang 10.0.7; AOSP's r450784e (14.0.7) is the
-# pair this tree's asm and the KSU patch set are known to assemble with.
-CLANG_BRANCH=master-kernel-build-2022
-CLANG_VERSION=r450784e
-USE_CUSTOM_CLANG=false
-USE_LLVM=false
-USE_GCC_COMPILER=false
-ENABLE_GCC_ARM64=true
-ENABLE_GCC_ARM32=true
+	local flash_block
+	if [ "$mode" = "gki" ]; then
+		flash_block=$'split_boot;\nflash_boot;'
+	else
+		flash_block=$'dump_boot;\nwrite_boot;'
+	fi
 
-# == KernelSU ==
-KSU_VARIANT=resukisu
-KSU_REF=main
-KSU_HOOK_MODE=none
+	cat >"${dest}/anykernel.sh" <<EOF
+### AnyKernel3 Ramdisk Mod Script
+## osm0sis @ xda-developers
 
-# == Patches / hiding ==
-# SUSFS stays off for the first boot: in ReSukiSU/BakaSU CONFIG_KSU_SUSFS is a
-# member of the "KernelSU Hooking Method" choice and forces the inline-hook path
-# whose hooks take `struct filename **`, which a 4.19 do_faccessat() has no
-# equivalent for. Bring-up order: manual-hook root first, SUSFS second.
-ENABLE_SUSFS=true
-ENABLE_PATH_UMOUNT=true
-ENABLE_HIDE_STUFF=true
-ENABLE_KPM=false
-ENABLE_BBG=false
+properties() { '
+kernel.string=${kstring}
+do.devicecheck=0
+do.modules=0
+do.systemless=1
+do.cleanup=1
+do.cleanuponabort=0
+device.name1=
+supported.versions=
+'; }
 
-# == Kconfig ==
-ADD_KPROBES_CONFIG=true
-ADD_OVERLAYFS_CONFIG=true
-LTO_MODE=none
-DISABLE_CC_WERROR=true
-# Empty on purpose: the base is the phone's own .config, which already carries
-# EROFS_FS, KERNEL_GZIP, OVERLAY_FS, PSTORE_RAM/CONSOLE and MI_MEMORY_SYSFS.
-# Every symbol forced here would be a deviation from the ABI we are trying to
-# preserve, so nothing is forced.
-EXTRA_DEFCONFIG=CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y CONFIG_KSU_SUSFS_ENABLE_LOG=n
+BLOCK=auto;
+IS_SLOT_DEVICE=auto;
+RAMDISK_COMPRESSION=auto;
+PATCH_VBMETA_FLAG=auto;
 
-# The whole point of the graft: if techpack/display compiles nothing, the
-# kernel still links (only Xiaomi's drm_sysfs.c references dsi_display_*) and
-# the phone shows a black screen with no USB. Fail the build instead.
-REQUIRE_DISPLAY_TECHPACK=true
+. tools/ak3-core.sh;
 
-# Nothing needs to be off: this tree is the one the config came from, so it
-# compiles its own configuration as shipped.
-MUST_BE_OFF=
+${flash_block}
+EOF
+	chmod 0755 "${dest}/anykernel.sh"
+}
 
-# genksyms cannot type gsi_write_channel_scratch (a packed union by value), so
-# that one kcrctab slot keeps a weak reference with no definition. GNU ld folded
-# it to 0 and shipped; ld.lld rejects the ABS32 while vmlinux links -shared:
-#   relocation R_AARCH64_ABS32 cannot be used against symbol
-#   '__crc_gsi_write_channel_scratch'; recompile with -fPIC
-# The default patches.sh entry pins it hidden+absolute (verified with ld.lld),
-# which stores 0 exactly as the stock image does.
-MODVERSIONS_CRC_WEAK_SYMS=drivers/platform/msm/gsi/gsi.c:gsi_write_channel_scratch
+make_anykernel3() {
+	if is_true "${DRY_RUN:-false}"; then
+		info "dry-run mode active; skipping AnyKernel3 packaging"
+		return 0
+	fi
 
-# == AnyKernel3 / packaging ==
-AK3_MODE=legacy
-NEED_DTBO=false
-BUILD_BOOT_IMG=false
+	group "Building AnyKernel3 package"
+	rm -rf "$AK3"
 
-# == Runner ==
-DRY_RUN=false
-ENABLE_CCACHE=true
-ENABLE_TOOLCHAIN_CACHE=true
-REMOVE_UNUSED_PACKAGES=true
-KEEP_GOING=true
+	if is_true "${USE_CUSTOM_ANYKERNEL3:-false}"; then
+		local src=${CUSTOM_ANYKERNEL3_SOURCE:?CUSTOM_ANYKERNEL3_SOURCE required}
+		local clean_src=${src%%\?*}
+		case "$clean_src" in
+			*.tar.gz | *.tgz | *.tar.xz | *.tar.zst | *.tar.bz2 | *.tar)
+				local ext="${clean_src##*/}"; ext="${ext#*.}"
+				fetch "$src" "${WORKSPACE}/ak3.${ext}"
+				extract_archive "${WORKSPACE}/ak3.${ext}" "$AK3"
+				rm -f "${WORKSPACE}/ak3.${ext}" ;;
+			*.zip)
+				fetch "$src" "${WORKSPACE}/ak3.zip"
+				extract_archive "${WORKSPACE}/ak3.zip" "$AK3"
+				rm -f "${WORKSPACE}/ak3.zip" ;;
+			*.git | *github.com/* | *gitlab.com/* | *codeberg.org/*)
+				git_clone_ref "$src" "${CUSTOM_ANYKERNEL3_BRANCH:-}" "$AK3" ;;
+			*)
+				fetch "$src" "${WORKSPACE}/ak3.zip"
+				extract_archive "${WORKSPACE}/ak3.zip" "$AK3"
+				rm -f "${WORKSPACE}/ak3.zip" ;;
+		esac
+	else
+		git_clone_ref "https://github.com/osm0sis/AnyKernel3" "" "$AK3"
+		# Remove upstream Maguro sample payload and emit a clean, mode-aware script.
+		rm -rf "${AK3}/ramdisk" "${AK3}/patch"
+		local mode
+		mode=$(ak3_resolve_mode)
+		ak3_write_script "$AK3" "$mode"
+		info "generated AnyKernel3 script (mode: ${mode}, IS_SLOT_DEVICE=auto)"
+	fi
 
+	image="${BOOT_OUT}/${KERNEL_IMAGE_NAME}"
+	if [ ! -f "$image" ]; then
+		for candidate in "${BOOT_OUT}/Image.gz-dtb" "${BOOT_OUT}/Image.gz" "${BOOT_OUT}/zImage" "${WORKSPACE}/out/arch/${ARCH}/boot/Image"; do
+			if [ -f "$candidate" ]; then image="$candidate"; break; fi
+		done
+	fi
+	[ -f "$image" ] || die "kernel image missing at ${BOOT_OUT}/${KERNEL_IMAGE_NAME}"
+	if [ "$image" != "${BOOT_OUT}/${KERNEL_IMAGE_NAME}" ]; then
+		cp "$image" "${BOOT_OUT}/${KERNEL_IMAGE_NAME}" || die "failed to normalize kernel image path"
+		image="${BOOT_OUT}/${KERNEL_IMAGE_NAME}"
+	fi
+	cp "$image" "${AK3}/${KERNEL_IMAGE_NAME}"
+	if is_true "${CHECK_DTBO_IS_OK:-false}"; then
+		cp "${BOOT_OUT}/dtbo.img" "${AK3}/"
+	fi
+	rm -rf "${AK3}/.git" "${AK3}/.github" "${AK3}/README.md"
+
+	if command -v zip >/dev/null 2>&1; then
+		local zip_name="AnyKernel3${LOCALVERSION:-}${UPLOADNAME:-}-${DEVICE:-kernel}-${BUILD_TIME:-build}.zip"
+		local zip_path="${WORKSPACE}/${zip_name}"
+		rm -f "$zip_path"
+		( cd "$AK3" && zip -qr9 "$zip_path" . )
+		export_env AK3_ZIP_PATH "$zip_path"
+		ok "AnyKernel3 zip packed: ${zip_name} ($(du -h "$zip_path" | cut -f1))"
+	fi
+
+	ok "AnyKernel3 package assembled"
+	endgroup
+}
+
+# Run mkbootimg.py with shell-parsed arguments from unpack_bootimg --format mkbootimg
+# so quoted values such as `--cmdline 'foo bar'` are never word-split by bash.
+run_mkbootimg_with_fmt() {
+	local tool=$1 fmt=$2 out_img=$3
+	python3 - "$tool" "$fmt" "$out_img" <<'PY'
+import shlex, subprocess, sys
+tool, fmt, out_img = sys.argv[1], sys.argv[2], sys.argv[3]
+args = [sys.executable, tool, *shlex.split(fmt), "-o", out_img]
+res = subprocess.run(args)
+sys.exit(res.returncode)
+PY
+}
+
+make_boot_image() {
+	if is_true "${DRY_RUN:-false}"; then
+		info "dry-run mode active; skipping boot image repack"
+		return 0
+	fi
+	is_true "${BUILD_BOOT_IMG:-false}" || return 0
+	group "Repacking boot image"
+
+	local src=${SOURCE_BOOT_IMAGE:?SOURCE_BOOT_IMAGE required}
+	local src_img="${WORKSPACE}/boot-source.img"
+	if [ -f "$src" ]; then
+		cp "$src" "$src_img"
+	else
+		fetch "$src" "$src_img"
+	fi
+
+	local backend=${BOOT_IMG_BACKEND:-auto}
+	local tools="${WORKSPACE}/tools"
+
+	if [ "$backend" = "magiskboot" ]; then
+		local mb
+		mb=$(command -v magiskboot || echo "${tools}/magiskboot")
+		[ -x "$mb" ] || die "magiskboot executable not found"
+		local work="${WORKSPACE}/magiskboot-work"
+		rm -rf "$work"; mkdir -p "$work"
+		cd "$work"
+		cp "$src_img" boot.img
+		"$mb" unpack -h boot.img || die "magiskboot unpack failed"
+		cp "${BOOT_OUT}/${KERNEL_IMAGE_NAME}" kernel \
+			|| die "failed to copy ${KERNEL_IMAGE_NAME} into magiskboot workdir"
+		"$mb" repack boot.img "${WORKSPACE}/boot.img" || die "magiskboot repack failed"
+	else
+		[ -f "${tools}/unpack_bootimg.py" ] && [ -f "${tools}/mkbootimg.py" ] \
+			|| die "mkbootimg tools not found at ${tools}"
+
+		cd "$WORKSPACE"
+		local fmt
+		fmt=$(python3 "${tools}/unpack_bootimg.py" --boot_img "$src_img" --format mkbootimg) \
+			|| die "failed to read the source boot image"
+		info "source boot image args: ${fmt}"
+
+		rm -rf "${WORKSPACE}/out"
+		python3 "${tools}/unpack_bootimg.py" --boot_img "$src_img" --out "${WORKSPACE}/out" >/dev/null \
+			|| die "failed to unpack the source boot image"
+
+		cp "${BOOT_OUT}/${KERNEL_IMAGE_NAME}" "${WORKSPACE}/out/kernel" \
+			|| die "could not stage the new kernel into the unpacked ramdisk"
+
+		run_mkbootimg_with_fmt "${tools}/mkbootimg.py" "$fmt" "${WORKSPACE}/boot.img" \
+			|| die "mkbootimg failed"
+	fi
+
+	[ -s "${WORKSPACE}/boot.img" ] || die "boot.img was not produced"
+
+	ok "boot.img built ($(du -h "${WORKSPACE}/boot.img" | cut -f1))"
+	export_env MAKE_BOOT_IMAGE_IS_OK true
+	endgroup
+}
+
+write_manifest() {
+	if is_true "${DRY_RUN:-false}"; then
+		return 0
+	fi
+	local meta_dir="${WORKSPACE}/meta"
+	mkdir -p "$meta_dir"
+
+	if [ -f "${WORKSPACE}/diagnostics/defconfig.diff" ]; then
+		cp "${WORKSPACE}/diagnostics/defconfig.diff" "${meta_dir}/defconfig.diff"
+	fi
+
+	: >"${meta_dir}/SHA256SUMS"
+	local f
+	for f in "${BOOT_OUT}/${KERNEL_IMAGE_NAME}" "${BOOT_OUT}/dtbo.img" "${WORKSPACE}/boot.img" "${AK3_ZIP_PATH:-}"; do
+		[ -n "$f" ] && [ -f "$f" ] || continue
+		printf '%s  %s\n' "$(sha256_file "$f")" "$(basename "$f")" >>"${meta_dir}/SHA256SUMS"
+	done
+
+	python3 - "${meta_dir}/build-manifest.json" <<'PY'
+import json, os, sys
+data = {
+    "device": os.environ.get("DEVICE", ""),
+    "arch": os.environ.get("ARCH", ""),
+    "kernel_source": os.environ.get("KERNEL_SOURCE", ""),
+    "kernel_branch": os.environ.get("KERNEL_SOURCE_BRANCH", ""),
+    "kernel_commit": os.environ.get("KERNEL_COMMIT_SHA", ""),
+    "kernel_version": os.environ.get("KERNEL_VERSION", ""),
+    "kernel_release": os.environ.get("KERNEL_RELEASE", ""),
+    "ksu_variant": os.environ.get("KSU_VARIANT", ""),
+    "ksu_name": os.environ.get("KSU_NAME", "none"),
+    "ksu_version": os.environ.get("KSU_VERSION_LABEL", ""),
+    "ksu_manager_url": os.environ.get("KSU_MANAGER_URL", ""),
+    "hook_mode": os.environ.get("KSU_HOOK_MODE_RESOLVED", ""),
+    "susfs_enabled": os.environ.get("ENABLE_SUSFS", "false"),
+    "susfs_version": os.environ.get("SUSFS_VERSION", ""),
+    "bbg_enabled": os.environ.get("ENABLE_BBG", "false"),
+    "lxc_enabled": os.environ.get("ENABLE_LXC", "false"),
+    "docker_enabled": os.environ.get("ENABLE_DOCKER", "false"),
+    "kpm_enabled": os.environ.get("ENABLE_KPM", "false"),
+    "lto_mode": os.environ.get("LTO_MODE", "default"),
+    "build_time": os.environ.get("BUILD_TIME", ""),
+}
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+    fh.write("\n")
+PY
+	ok "wrote build manifest and SHA256SUMS in meta/"
+}
+
+write_summary() {
+	if is_true "${DRY_RUN:-false}"; then
+		return 0
+	fi
+	summary ""
+	summary "### Build artifacts"
+	summary ""
+	summary "| Artifact | Size |"
+	summary "| --- | --- |"
+	local f
+	for f in "${BOOT_OUT}/${KERNEL_IMAGE_NAME}" "${BOOT_OUT}/dtbo.img" "${WORKSPACE}/boot.img" "${AK3_ZIP_PATH:-}"; do
+		[ -n "$f" ] && [ -f "$f" ] && summary "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"
+	done
+	[ -d "$AK3" ] && summary "| \`AnyKernel3\` (dir) | $(du -sh "$AK3" | cut -f1) |"
+	summary ""
+}
+
+if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
+	case "${1:-all}" in
+		anykernel3) make_anykernel3 ;;
+		bootimg)    make_boot_image ;;
+		manifest)   write_manifest ;;
+		all)        make_anykernel3; make_boot_image; write_manifest; write_summary ;;
+		*) die "unknown package step '$1'" ;;
+	esac
+fi
 
 
