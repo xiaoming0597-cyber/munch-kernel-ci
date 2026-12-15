@@ -106,9 +106,14 @@ make_anykernel3() {
 
 	image="${BOOT_OUT}/${KERNEL_IMAGE_NAME}"
 	if [ ! -f "$image" ]; then
-		for candidate in "${BOOT_OUT}/Image.gz-dtb" "${BOOT_OUT}/Image.gz" "${BOOT_OUT}/zImage" "${WORKSPACE}/out/arch/${ARCH}/boot/Image"; do
+		for candidate in "${BOOT_OUT}/Image.gz-dtb" "${BOOT_OUT}/Image.gz" "${BOOT_OUT}/Image.lz4" "${BOOT_OUT}/Image.gz.lz4" "${BOOT_OUT}/zImage" "${WORKSPACE}/out/arch/${ARCH}/boot/Image"; do
 			if [ -f "$candidate" ]; then image="$candidate"; break; fi
 		done
+		if [ ! -f "$image" ] && [ -d "$BOOT_OUT" ]; then
+			for candidate in "$BOOT_OUT"/Image*; do
+				if [ -f "$candidate" ]; then image="$candidate"; break; fi
+			done
+		fi
 	fi
 	[ -f "$image" ] || die "kernel image missing at ${BOOT_OUT}/${KERNEL_IMAGE_NAME}"
 	if [ "$image" != "${BOOT_OUT}/${KERNEL_IMAGE_NAME}" ]; then
