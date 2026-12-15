@@ -468,7 +468,7 @@ void inotify_show_fdinfo(struct seq_file *m, struct file *f)
 {
 	show_fdinfo(m, f, inotify_fdinfo);
 }
-#endif\n#endif\n#endif"""
+#endif\n#endif\n#endif\n#endif"""
     s=s[:start]+body+"\n"
     open(p,"w",encoding="utf-8").write(s)
 PY
