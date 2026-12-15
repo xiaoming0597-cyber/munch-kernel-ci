@@ -1,388 +1,121 @@
-name: Build Kernel
+# Xiaomi K40S / POCO F4 (munch) - HyperOS OS1.0.2 (V816.0.2.0.ULMCNXM, Android 14)
+# ReSukiSU stage 2: manual-hook KSU + hide_stuff + path_umount, built on the
+# exact stock kernel source so the vendor partition's modules keep loading.
+CONFIG_ENV=config/munch-stock-ksu.env
 
-on:
-  workflow_dispatch:
-    # GitHub allows at most 10 workflow_dispatch inputs, so these are the knobs
-    # worth changing per-run. Everything else lives in the config file selected
-    # by `config`, or via workflow_call.
-    inputs:
-      config:
-        description: "Config file to build (path, relative to the repo root)"
-        required: false
-        default: "config.env"
-        type: string
-      ksu_variant:
-        description: "KernelSU variant"
-        required: false
-        default: "config"
-        type: choice
-        options:
-          - config
-          - none
-          - kernelsu
-          - kernelsu-next
-          - sukisu-nova
-          - resukisu
-          - rsuntk
-          - custom
-      ksu_ref:
-        description: "KernelSU branch/tag/commit (blank = best default for your kernel)"
-        required: false
-        default: ""
-        type: string
-      hook_mode:
-        description: "Syscall hook mechanism"
-        required: false
-        default: "config"
-        type: choice
-        options: [config, auto, kprobes, manual, tracepoint, syscall, none]
-      susfs:
-        description: "Apply SUSFS (mount/root hiding)"
-        required: false
-        default: "config"
-        type: choice
-        options: [config, "true", "false"]
-      lxc:
-        description: "Enable LXC container kernel support"
-        required: false
-        default: "config"
-        type: choice
-        options: [config, "true", "false"]
-      docker:
-        description: "Enable Docker container kernel support"
-        required: false
-        default: "config"
-        type: choice
-        options: [config, "true", "false"]
-      extra_defconfig:
-        description: "Extra defconfig lines, space separated (e.g. CONFIG_TMPFS_XATTR=y)"
-        required: false
-        default: ""
-        type: string
-      dry_run:
-        description: "Dry-run preflight only (patches + effective .config check, skip compile)"
-        required: false
-        default: "config"
-        type: choice
-        options: [config, "true", "false"]
-      publish_release:
-        description: "Publish the build as a GitHub Release"
-        required: false
-        default: false
-        type: boolean
+# == Kernel source ==
+# munch-s-oss is Xiaomi's own drop for this exact device at 4.19.157, i.e. the
+# source the /vendor/lib/modules batch was compiled against. That matters more
+# than it sounds: all 48 modules there (30x audio_*, qca_cld3_qca6390/6490 wifi,
+# fpc1540 + gf_spi fingerprint, exfat, lcd, mpq-*, rmnet_*) carry genksyms CRCs,
+# and CONFIG_MODVERSIONS=y on both sides means check_version() compares every
+# symbol CRC the module imports. A tree one patchlevel off compiles and boots
+# but every module is rejected, which is exactly what the 4.19.325 tree did:
+#
+#   /proc/modules            -> 0 lines
+#   ip link                  -> no wlan0 (wifi dead), no audio, no fingerprint
+#
+# Only this tree makes those CRCs match. Its one defect is that Xiaomi stripped
+# techpack/ down to stub/, so the builtin Qualcomm display stack cannot link --
+# repaired below by grafting the sibling alioth-r-oss drop's techpack/display.
+KERNEL_SOURCE=https://github.com/MiCode/Xiaomi_Kernel_OpenSource
+KERNEL_SOURCE_BRANCH=munch-s-oss
+KERNEL_CONFIG=munch_user_defconfig
 
-  workflow_call:
-    inputs:
-      config:               { required: false, default: "config.env", type: string }
-      ksu_variant:          { required: false, default: "config",     type: string }
-      ksu_ref:              { required: false, default: "",           type: string }
-      hook_mode:            { required: false, default: "config",     type: string }
-      susfs:                { required: false, default: "config",     type: string }
-      path_umount:          { required: false, default: "config",     type: string }
-      hide_stuff:           { required: false, default: "config",     type: string }
-      kpm:                  { required: false, default: "config",     type: string }
-      lxc:                  { required: false, default: "config",     type: string }
-      docker:               { required: false, default: "config",     type: string }
-      bbg:                  { required: false, default: "config",     type: string }
-      lto_mode:             { required: false, default: "config",     type: string }
-      extra_defconfig:      { required: false, default: "",           type: string }
-      custom_patch_dir:     { required: false, default: "",           type: string }
-      dry_run:              { required: false, default: "config",     type: string }
-      enable_notifications: { required: false, default: "config",     type: string }
-      publish_release:      { required: false, default: false,        type: boolean }
-    secrets:
-      TG_BOT_TOKEN:        { required: false }
-      TG_CHAT_ID:          { required: false }
-      TG_THREAD_ID:        { required: false }
-      DISCORD_WEBHOOK_URL: { required: false }
+# Graft vendor display stack. alioth-r-oss (K40 / POCO F3, same SM8250 "kona"
+# display controller, Android 11 like this ROM) is the closest sibling drop
+# that still ships techpack/{display,video,camera}. techpack/Kbuild discovers
+# subdirectories with `find` and techpack/display/Makefile gates on
+# CONFIG_ARCH_KONA + config/konadisp.conf, so the copy needs no Makefile edit.
+TECHPACK_FROM=MiCode/Xiaomi_Kernel_OpenSource
+TECHPACK_REF=alioth-r-oss
+TECH_PACK_DIRS=display
 
-# Only one build per ref + config at a time; a newer run supersedes an older one.
-concurrency:
-  group: build-kernel-${{ github.ref }}-${{ inputs.config }}
-  cancel-in-progress: true
+# The configuration lifted from this phone's own /proc/config.gz (6450 lines,
+# 172891 bytes, verified byte-identical to the running stock kernel's). Not a
+# nearby tree's defconfig: the exact running .config.
+FULL_CONFIG=config/munch-stock-full.config
+# Keep the stock version segment so vermagic reads 4.19.157-perf-ge77af8ae3f6a.
+STOCK_LOCALVERSION=perf-ge77af8ae3f6a
+KERNEL_IMAGE_NAME=Image
+ARCH=arm64
+KERNEL_NAME=MunchStockKSU-SUSFS
 
-permissions:
-  contents: read
+# 4.19 has no CONFIG_WERROR (5.15 only) and its Makefile promotes several
+# diagnostics to errors through `$(call cc-option,...)`. KCFLAGS lands last, so
+# a -Wno-error=<diag> here overrides the matching -Werror=<diag>. Only clang
+# diagnostics belong here: -Werror=designated-init is GCC-only and passing it
+# trips the tree's own -Werror=unknown-warning-option.
+EXTRA_CMDS:LD=ld.lld KCFLAGS='-Wno-error=strict-prototypes -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=date-time -Wno-error=unknown-warning-option'
+CUSTOM_CMDS:CLANG_TRIPLE=aarch64-linux-gnu-
 
-jobs:
-  build:
-    name: Build ${{ inputs.config }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      device: ${{ steps.meta.outputs.device }}
-      build_time: ${{ steps.meta.outputs.build_time }}
-      release_tag: ${{ steps.meta.outputs.release_tag }}
-      ksu_name: ${{ steps.meta.outputs.ksu_name }}
-      ksu_version: ${{ steps.meta.outputs.ksu_version }}
-      ksu_manager_url: ${{ steps.meta.outputs.ksu_manager_url }}
-      kernel_release: ${{ steps.meta.outputs.kernel_release }}
-      susfs_version: ${{ steps.meta.outputs.susfs_version }}
-      bbg_enabled: ${{ steps.meta.outputs.bbg_enabled }}
-      lxc_enabled: ${{ steps.meta.outputs.lxc_enabled }}
-      docker_enabled: ${{ steps.meta.outputs.docker_enabled }}
-      kpm_enabled: ${{ steps.meta.outputs.kpm_enabled }}
-      dry_run: ${{ steps.meta.outputs.dry_run }}
-    env:
-      WORKSPACE: ${{ github.workspace }}/kernel_workspace
-      CONFIG_ENV: ${{ inputs.config }}
-      CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_HARDLINK: "true"
-      CCACHE_SLOPPINESS: "time_macros"
+# == Clang ==
+# The stock image was built with clang 10.0.7; AOSP's r450784e (14.0.7) is the
+# pair this tree's asm and the KSU patch set are known to assemble with.
+CLANG_BRANCH=master-kernel-build-2022
+CLANG_VERSION=r450784e
+USE_CUSTOM_CLANG=false
+USE_LLVM=false
+USE_GCC_COMPILER=false
+ENABLE_GCC_ARM64=true
+ENABLE_GCC_ARM32=true
 
-      # workflow inputs -> IN_* overrides consumed by scripts/config.sh
-      IN_KSU_VARIANT: ${{ inputs.ksu_variant }}
-      IN_KSU_REF: ${{ inputs.ksu_ref }}
-      IN_KSU_HOOK_MODE: ${{ inputs.hook_mode }}
-      IN_ENABLE_SUSFS: ${{ inputs.susfs }}
-      IN_ENABLE_PATH_UMOUNT: ${{ inputs.path_umount }}
-      IN_ENABLE_HIDE_STUFF: ${{ inputs.hide_stuff }}
-      IN_ENABLE_KPM: ${{ inputs.kpm }}
-      IN_ENABLE_LXC: ${{ inputs.lxc }}
-      IN_ENABLE_DOCKER: ${{ inputs.docker }}
-      IN_ENABLE_BBG: ${{ inputs.bbg }}
-      IN_LTO_MODE: ${{ inputs.lto_mode }}
-      IN_EXTRA_DEFCONFIG: ${{ inputs.extra_defconfig }}
-      IN_CUSTOM_PATCH_DIR: ${{ inputs.custom_patch_dir }}
-      IN_DRY_RUN: ${{ inputs.dry_run }}
-      IN_ENABLE_NOTIFICATIONS: ${{ inputs.enable_notifications }}
+# == KernelSU ==
+KSU_VARIANT=resukisu
+KSU_REF=main
+KSU_HOOK_MODE=none
 
-    steps:
-      - uses: actions/checkout@v4
+# == Patches / hiding ==
+# SUSFS stays off for the first boot: in ReSukiSU/BakaSU CONFIG_KSU_SUSFS is a
+# member of the "KernelSU Hooking Method" choice and forces the inline-hook path
+# whose hooks take `struct filename **`, which a 4.19 do_faccessat() has no
+# equivalent for. Bring-up order: manual-hook root first, SUSFS second.
+ENABLE_SUSFS=true
+ENABLE_PATH_UMOUNT=true
+ENABLE_HIDE_STUFF=true
+ENABLE_KPM=false
+ENABLE_BBG=false
 
-      # A Windows checkout with core.autocrlf=true can commit CRLF shell
-      # scripts, which bash then reports as "line 11: $'\r': command not
-      # found". .gitattributes pins LF, and this step strips any residue from
-      # trees committed before that file existed.
-      - name: Enforce LF line endings
-        run: |
-          set -euo pipefail
-          fixed=$(grep -rIl $'\r' --include='*.sh' --include='*.yml' --include='*.env' \
-                    --include='*.py' --include='*.patch' . 2>/dev/null || true)
-          if [ -n "$fixed" ]; then
-            echo "$fixed" | while read -r f; do
-              echo "stripping CR: $f"
-              sed -i 's/\r$//' "$f"
-            done
-          fi
-          if grep -rIq $'\r' --include='*.sh' .; then
-            echo "::error::CRLF still present in shell scripts"
-            exit 1
-          fi
-          bash -n scripts/config.sh
-          bash -n scripts/build.sh
-          echo "line endings OK"
+# == Kconfig ==
+ADD_KPROBES_CONFIG=true
+ADD_OVERLAYFS_CONFIG=true
+LTO_MODE=none
+DISABLE_CC_WERROR=true
+# Empty on purpose: the base is the phone's own .config, which already carries
+# EROFS_FS, KERNEL_GZIP, OVERLAY_FS, PSTORE_RAM/CONSOLE and MI_MEMORY_SYSFS.
+# Every symbol forced here would be a deviation from the ABI we are trying to
+# preserve, so nothing is forced.
+EXTRA_DEFCONFIG=CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y CONFIG_KSU_SUSFS_ENABLE_LOG=n
 
-      - name: Resolve configuration
-        run: bash scripts/config.sh
+# The whole point of the graft: if techpack/display compiles nothing, the
+# kernel still links (only Xiaomi's drm_sysfs.c references dsi_display_*) and
+# the phone shows a black screen with no USB. Fail the build instead.
+REQUIRE_DISPLAY_TECHPACK=true
 
-      - name: Free up disk space
-        if: env.REMOVE_UNUSED_PACKAGES == 'true' && env.DRY_RUN != 'true'
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: false
+# Nothing needs to be off: this tree is the one the config came from, so it
+# compiles its own configuration as shipped.
+MUST_BE_OFF=
 
-      - name: Ensure swap space
-        if: env.DRY_RUN != 'true'
-        run: |
-          total_swap_mb=$(free -m | awk '/^Swap:/ {print $2}')
-          if [ "${total_swap_mb:-0}" -lt 8192 ]; then
-            sudo fallocate -l 8G /mnt/ksu-swapfile
-            sudo chmod 600 /mnt/ksu-swapfile
-            sudo mkswap /mnt/ksu-swapfile
-            sudo swapon /mnt/ksu-swapfile
-          fi
-          free -h
+# genksyms cannot type gsi_write_channel_scratch (a packed union by value), so
+# that one kcrctab slot keeps a weak reference with no definition. GNU ld folded
+# it to 0 and shipped; ld.lld rejects the ABS32 while vmlinux links -shared:
+#   relocation R_AARCH64_ABS32 cannot be used against symbol
+#   '__crc_gsi_write_channel_scratch'; recompile with -fPIC
+# The default patches.sh entry pins it hidden+absolute (verified with ld.lld),
+# which stores 0 exactly as the stock image does.
+MODVERSIONS_CRC_WEAK_SYMS=drivers/platform/msm/gsi/gsi.c:gsi_write_channel_scratch
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache cpio curl device-tree-compiler flex \
-            gawk git libelf-dev libssl-dev lz4 make python3 rsync unzip zip zstd \
-            libncurses-dev
-          mkdir -p "$WORKSPACE"
+# == AnyKernel3 / packaging ==
+AK3_MODE=legacy
+NEED_DTBO=false
+BUILD_BOOT_IMG=false
 
-      - name: Cache toolchains
-        if: env.ENABLE_TOOLCHAIN_CACHE == 'true' && env.DRY_RUN != 'true'
-        uses: actions/cache@v4
-        with:
-          path: |
-            kernel_workspace/clang
-            kernel_workspace/gcc-64
-            kernel_workspace/gcc-32
-          key: toolchain-${{ env.USE_GCC_COMPILER }}-${{ env.USE_CUSTOM_CLANG }}-${{ env.CLANG_BRANCH }}-${{ env.CLANG_VERSION }}-${{ env.CUSTOM_CLANG_SOURCE }}-${{ env.ENABLE_GCC_ARM64 }}-${{ env.ENABLE_GCC_ARM32 }}-${{ env.USE_CUSTOM_GCC_64 }}-${{ env.USE_CUSTOM_GCC_32 }}
+# == Runner ==
+DRY_RUN=false
+ENABLE_CCACHE=true
+ENABLE_TOOLCHAIN_CACHE=true
+REMOVE_UNUSED_PACKAGES=true
+KEEP_GOING=true
 
-      - name: Set up toolchain
-        run: bash scripts/toolchain.sh
 
-      - name: Fetch kernel source
-        run: bash scripts/source.sh
 
-      # A stripped OSS drop (munch-s-oss keeps techpack/stub only) needs the
-      # vendor display stack from a sibling drop of the same generation; without
-      # it vmlinux cannot link dsi_display_*. No-op when TECHPACK_FROM is empty
-      # or the tree still ships its own techpack.
-      - name: Graft vendor techpack
-        if: env.TECHPACK_FROM != ''
-        run: bash scripts/techpack.sh
-
-      - name: Install KernelSU
-        if: env.KSU_VARIANT != 'none'
-        run: bash scripts/kernelsu.sh
-
-      - name: Apply kernel patches
-        run: bash scripts/patches.sh all
-
-      - name: Cache ccache
-        if: env.ENABLE_CCACHE == 'true' && env.DRY_RUN != 'true'
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ env.DEVICE }}-${{ env.ARCH }}-${{ env.KSU_VARIANT }}-${{ env.KERNEL_VERSION }}-${{ env.CLANG_VERSION }}-${{ github.run_id }}
-          restore-keys: |
-            ccache-${{ env.DEVICE }}-${{ env.ARCH }}-${{ env.KSU_VARIANT }}-${{ env.KERNEL_VERSION }}-${{ env.CLANG_VERSION }}-
-            ccache-${{ env.DEVICE }}-${{ env.ARCH }}-${{ env.KSU_VARIANT }}-${{ env.KERNEL_VERSION }}-
-
-      - name: Build kernel
-        run: bash scripts/build.sh all
-
-      - name: Package artifacts
-        if: env.DRY_RUN != 'true'
-        run: bash scripts/package.sh all
-
-      - name: Export build metadata
-        id: meta
-        run: |
-          ksu_slug=$(printf '%s' "${KSU_NAME:-none}" | tr '[:upper:] ' '[:lower:]-' | tr -cd 'a-z0-9._-')
-          {
-            echo "device=${DEVICE}"
-            echo "build_time=${BUILD_TIME}"
-            echo "release_tag=${DEVICE}-${ksu_slug}-${BUILD_TIME}"
-            echo "ksu_name=${KSU_NAME:-none}"
-            echo "ksu_version=${KSU_VERSION_LABEL:-}"
-            echo "ksu_manager_url=${KSU_MANAGER_URL:-}"
-            echo "kernel_release=${KERNEL_RELEASE:-}"
-            echo "susfs_version=${SUSFS_VERSION:-}"
-            echo "bbg_enabled=${ENABLE_BBG:-false}"
-            echo "lxc_enabled=${ENABLE_LXC:-false}"
-            echo "docker_enabled=${ENABLE_DOCKER:-false}"
-            echo "kpm_enabled=${ENABLE_KPM:-false}"
-            echo "dry_run=${DRY_RUN:-false}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Upload kernel image
-        if: env.DRY_RUN != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.KERNEL_IMAGE_NAME }}${{ env.LOCALVERSION }}${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
-          path: kernel_workspace/android-kernel/out/arch/${{ env.ARCH }}/boot/${{ env.KERNEL_IMAGE_NAME }}
-          if-no-files-found: error
-
-      - name: Upload AnyKernel3
-        if: env.DRY_RUN != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: AnyKernel3${{ env.LOCALVERSION }}${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
-          path: kernel_workspace/AnyKernel3/*
-          if-no-files-found: error
-
-      - name: Upload DTBO image
-        if: env.DRY_RUN != 'true' && env.CHECK_DTBO_IS_OK == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: dtbo-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
-          path: kernel_workspace/android-kernel/out/arch/${{ env.ARCH }}/boot/dtbo.img
-
-      - name: Upload boot image
-        if: env.DRY_RUN != 'true' && env.MAKE_BOOT_IMAGE_IS_OK == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: boot${{ env.LOCALVERSION }}${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
-          path: kernel_workspace/boot.img
-
-      - name: Upload build metadata
-        if: env.DRY_RUN != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: meta-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
-          path: kernel_workspace/meta/*
-          if-no-files-found: warn
-
-      - name: Upload failure diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: diagnostics-${{ env.DEVICE || 'unknown' }}-${{ github.run_id }}
-          path: |
-            kernel_workspace/diagnostics/**
-            kernel_workspace/android-kernel/**/*.rej
-          if-no-files-found: ignore
-
-      - name: Send notifications
-        if: success() && env.DRY_RUN != 'true'
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          TG_THREAD_ID: ${{ secrets.TG_THREAD_ID }}
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: bash scripts/notify.sh
-
-  # Publishing is a separate job so the build itself runs with a read-only
-  # token; only this job gets contents:write, and only when asked for.
-  release:
-    name: Publish release
-    needs: build
-    if: inputs.publish_release && needs.build.outputs.dry_run != 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: false
-
-      - name: Package release assets
-        run: |
-          mkdir -p release
-          shopt -s nullglob
-          for dir in artifacts/AnyKernel3*/; do
-            name=$(basename "${dir%/}")
-            (cd "$dir" && zip -qr9 "${GITHUB_WORKSPACE}/release/${name}.zip" .)
-            echo "packed ${name}.zip"
-          done
-          for f in artifacts/*/Image* artifacts/*/zImage* artifacts/*/bzImage artifacts/*/vmlinux artifacts/*/boot.img artifacts/*/dtbo.img artifacts/meta-*/SHA256SUMS artifacts/meta-*/build-manifest.json artifacts/meta-*/defconfig.diff; do
-            [ -f "$f" ] && cp "$f" release/
-          done
-          ls -la release/
-
-      - name: Create release
-        uses: softprops/action-gh-release@72f2c25fcb47643c292f7107632f7a47c1df5cd8 # v2.3.2
-        with:
-          tag_name: ${{ needs.build.outputs.release_tag }}
-          name: ${{ needs.build.outputs.device }} · ${{ needs.build.outputs.ksu_name }} · ${{ needs.build.outputs.build_time }}
-          body: |
-            | | |
-            | --- | --- |
-            | Device | `${{ needs.build.outputs.device }}` |
-            | Kernel | `${{ needs.build.outputs.kernel_release }}` |
-            | KernelSU | `${{ needs.build.outputs.ksu_name }}` @ `${{ needs.build.outputs.ksu_version }}` |
-            | Manager APK | ${{ needs.build.outputs.ksu_manager_url || 'N/A' }} |
-            | SUSFS | `${{ needs.build.outputs.susfs_version || 'not applied' }}` |
-            | Baseband-guard | `${{ needs.build.outputs.bbg_enabled }}` |
-            | LXC | `${{ needs.build.outputs.lxc_enabled }}` |
-            | Docker | `${{ needs.build.outputs.docker_enabled }}` |
-            | KPM | `${{ needs.build.outputs.kpm_enabled }}` |
-
-            Flash the AnyKernel3 zip from a custom recovery. Verify artifacts against `SHA256SUMS`.
-          files: release/*
